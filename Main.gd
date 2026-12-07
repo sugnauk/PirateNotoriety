@@ -50,6 +50,10 @@ var class_id = 0
 var reputation = 0
 var ram_cooldown = 0.0
 var patrol_timer = 0.0
+var fort_cool = 0.0
+var rain_nodes: Array = []
+var last_terrain = ""
+var ship_label_timer = 0.0
 var ship_classes = [
 	{"name":"Sloop","speed":19.0,"turn":1.5,"hull":85.0,"draft":0,"guns":2,"capacity":200,"scale":0.85},
 	{"name":"Brig","speed":17.5,"turn":1.15,"hull":110.0,"draft":1,"guns":3,"capacity":350,"scale":1.0},
@@ -151,6 +155,7 @@ func build_world():
 		var a = TAU*i/32.0
 		block(world,Vector3(cos(a)*9,0.12,sin(a)*9),Vector3(.85,.16,.85),Color("e9cb71"))
 	build_archipelago()
+	build_rain()
 	cam = Camera3D.new()
 	cam.fov = 66
 	cam.far = 1000
@@ -244,7 +249,7 @@ func reset():
 		player.queue_free()
 	class_id = 0
 	player = make_ship("player",Vector3(0,0,-16))
-	player.scale = Vector3.ONE*ship_classes[class_id].scale
+	configure_class_visual(player,class_id)
 	hull = ship_classes[class_id].hull
 	sail_health = 100.0
 	disguised = false
@@ -254,6 +259,8 @@ func reset():
 	reputation = 0
 	ram_cooldown = 0.0
 	patrol_timer = 0.0
+	fort_cool = 0.0
+	last_terrain = ""
 	throttle = .5
 	speed = 0.0
 	heat = 0.0
@@ -282,13 +289,22 @@ func spawn_ship(kind: String,p: Vector3,tier: int = 1):
 	var visual = "navy" if kind in ["navy","patrol"] else ("player" if kind=="pirate" else "merchant")
 	var n = make_ship(visual,p)
 	var cls = clampi(tier-1,0,3) if kind in ["navy","patrol","treasure"] else rng.randi_range(0,1)
-	n.scale = Vector3.ONE*ship_classes[cls].scale
+	configure_class_visual(n,cls)
 	n.rotation.y = rng.randf_range(0,TAU)
 	var destination = harbours[rng.randi_range(0,harbours.size()-1)].pos
 	var hp = 48.0 if kind=="merchant" else (145.0 if kind=="treasure" else 50.0+10*tier)
 	if kind=="treasure":
 		block(n,Vector3(0,1.7,2.3),Vector3(1.8,.7,1.3),Color("e2bd4d"))
-	ships.append({"node":n,"kind":kind,"tier":tier,"class_id":cls,"hp":hp,"max_hp":hp,"sails":100.0,"cool":rng.randf_range(1.0,3.0),"dest":destination,"alert":false,"memory":0.0,"last_seen":p,"target":null,"distress":false,"surrendered":false})
+	var label = Label3D.new()
+	n.add_child(label)
+	label.position = Vector3(0,5.8,0)
+	label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	label.pixel_size = .024
+	label.font_size = 46
+	label.outline_size = 9
+	label.modulate = Color("f8ddaa")
+	label.text = kind.capitalize()+" | "+ship_classes[cls].name
+	ships.append({"label":label,"node":n,"kind":kind,"tier":tier,"class_id":cls,"hp":hp,"max_hp":hp,"sails":100.0,"cool":rng.randf_range(1.0,3.0),"dest":destination,"alert":false,"memory":0.0,"last_seen":p,"target":null,"distress":false,"surrendered":false})
 
 func pressed(k: Key) -> bool:
 	return Input.is_physical_key_pressed(k)
@@ -362,6 +378,7 @@ func _physics_process(dt: float):
 	clock += dt
 	update_weather(dt)
 	handle_tactics(dt)
+	update_fort(dt)
 	message_timer -= dt
 	if message_timer <= 0:
 		notice.text = ""
@@ -466,6 +483,14 @@ func update_ships(dt: float):
 		var naval = s.kind in ["navy","patrol"]
 		var hostile = naval and heat>0
 		var visible = dist<95 and can_see(n.position,player.position)
+		s.label.visible = dist<95
+		s.label.text = "%s | %s\n%d%% hull%s" % [s.kind.capitalize(),ship_classes[s.class_id].name,int(100*s.hp/s.max_hp)," | SURRENDERED" if s.surrendered else ""]
+		if s.surrendered:
+			s.label.modulate = Color("f5efc5")
+		elif naval:
+			s.label.modulate = Color("f17b68") if s.alert else Color("b9d5f4")
+		elif s.kind=="treasure":
+			s.label.modulate = Color("ffd454")
 		if disguised and dist>20:
 			visible = false
 		var dest: Vector3 = s.dest
@@ -489,14 +514,14 @@ func update_ships(dt: float):
 				s.cool = maxf(1.4,3.7-s.tier*.28)
 				if s.tier>=4 and rng.randf()<.25:
 					shots.back().chain = true
-		elif s.kind in ["merchant","treasure"] and s.hp<s.max_hp:
+		elif s.kind in ["merchant","treasure"] and (s.hp<s.max_hp or (reputation>=30 and dist<24 and not disguised)):
 			dest = n.position-toward.normalized()*65
 			velocity = 11.0
 			if not s.distress:
 				s.distress = true
 				heat = minf(6,heat+.45)
 				announce("Distress signal — naval patrols alerted")
-			if s.hp<s.max_hp*.30 or s.sails<20:
+			if s.hp<s.max_hp*.30 or s.sails<20 or (s.kind=="merchant" and reputation>=30 and dist<24):
 				s.surrendered = true
 				velocity = 1.0
 		else:
@@ -522,6 +547,8 @@ func update_ships(dt: float):
 		if s.surrendered:
 			velocity = 1.0
 		velocity *= .35+.65*s.sails/100.0
+		var wind = Vector3(sin(wind_angle),0,cos(wind_angle))
+		velocity *= .84+.16*forward(n).dot(wind)
 		if in_zone(n.position,storms):
 			velocity *= .75
 		var draft = int(ship_classes[s.class_id].draft)
@@ -923,7 +950,12 @@ func handle_tactics(dt: float):
 			var port = nearest_harbour(player.position)
 			if player.position.distance_to(port.pos)<12 and speed<4 and heat<=0 and cargo==0:
 				class_id = i
-				player.scale = Vector3.ONE*ship_classes[i].scale
+				var old_heading = player.rotation.y
+				var position_before = player.position
+				player.queue_free()
+				player = make_ship("player",position_before)
+				player.rotation.y = old_heading
+				configure_class_visual(player,i)
 				hull = ship_classes[i].hull
 				sail_health = 100
 				show_rig_damage(player,sail_health)
@@ -969,6 +1001,23 @@ func update_weather(dt: float):
 	weather.background_color = weather.background_color.lerp(Color("52667c") if dark else (Color("a4b4be") if mist else Color("e2bba0")),dt*.8)
 	world_sun.light_energy = lerpf(world_sun.light_energy,.55 if dark else (0.85 if mist else 1.45),dt*.8)
 	weather.fog_density = lerpf(weather.fog_density,.035 if mist else (.015 if dark else .0025),dt*.8)
+	weather.fog_light_color = weather.background_color
+	for drop in rain_nodes:
+		drop.visible = dark
+		if dark:
+			drop.position += Vector3(-dt*5,-dt*26,dt*2)
+			var offset = drop.position-player.position
+			if offset.y<0 or absf(offset.x)>22 or absf(offset.z)>22:
+				drop.position = player.position+Vector3(rng.randf_range(-19,19),rng.randf_range(10,18),rng.randf_range(-19,19))
+	var terrain = "storm" if dark else ("fog" if mist else ("reef" if in_zone(player.position,reefs) else "open"))
+	if terrain!=last_terrain:
+		last_terrain = terrain
+		if terrain=="storm":
+			announce("Squall — reduced visibility and sailing speed")
+		elif terrain=="fog":
+			announce("Fog bank — conceal yourself from the Navy")
+		elif terrain=="reef":
+			announce("Shallow waters — deep-draught vessels risk damage")
 
 func wind_bearing() -> String:
 	return ["S","SW","W","NW","N","NE","E","SE"][posmod(int(round(wind_angle/(PI/4))),8)]
@@ -1024,3 +1073,44 @@ func show_rig_damage(n: Node3D,health: float):
 	for item in n.get_child(0).get_children():
 		if item.is_in_group("rigging"):
 			item.scale.y = maxf(.12,health/100.0)
+
+func configure_class_visual(n: Node3D,cls: int):
+	n.scale = Vector3.ONE*ship_classes[cls].scale
+	var body = n.get_child(0)
+	if cls==0:
+		body.scale.z = .85
+	elif cls>=2:
+		body.scale.z = 1.15
+		var mast = pole(body,Vector3(0,2.4,2.35),.10,.15,4.0,Color("65462e"))
+		var sail = block(body,Vector3(0,2.55,2.24),Vector3(2.0,1.7,.13),Color("d3c6a7"))
+		sail.add_to_group("rigging")
+		for side in [-1,1]:
+			for z in [-1.55,1.55]:
+				var cannon = pole(body,Vector3(side*1.25,.88,z),.13,.17,.75,Color("32383a"))
+				cannon.rotation.z = PI/2
+	if cls==3:
+		block(body,Vector3(0,1.7,2.05),Vector3(2.15,1.2,1.7),Color("9d7952"))
+		block(body,Vector3(0,2.35,2.05),Vector3(2.4,.22,1.9),Color("644432"))
+
+func build_rain():
+	for i in range(90):
+		var n = block(world,Vector3(0,-10,0),Vector3(.035,.85,.035),Color("b2c7d8"))
+		n.rotation.z = -.2
+		n.visible = false
+		n.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		rain_nodes.append(n)
+
+func update_fort(dt: float):
+	fort_cool = maxf(0,fort_cool-dt)
+	var fort = Vector3(110,0,-120)
+	if player.position.distance_to(fort)<85 and heat>=1 and not disguised and fort_cool<=0:
+		var launch = fort+(player.position-fort).normalized()*42+Vector3(0,1.1,0)
+		var aim = (player.position+forward(player)*speed*.35+Vector3(0,.9,0)-launch).normalized()
+		var m = SphereMesh.new()
+		m.radius = .25
+		m.height = .5
+		var b = mesh_at(world,m,launch,Color("ff9860"))
+		shots.append({"node":b,"dir":aim,"hostile":true,"life":1.7,"chain":false,"source":null,"faction":"navy","target":null})
+		burst(launch,Color("f4c06c"),5)
+		fort_cool = 4.5
+		announce("Royal Fortress firing — leave the coastal battery's range")
