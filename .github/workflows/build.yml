@@ -1,0 +1,58 @@
+name: Build playable prototype
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GODOT_VERSION: '4.3'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Godot and export templates
+        run: |
+          set -eu
+          BASE="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable"
+          curl --retry 3 -fsSL "$BASE/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip" -o /tmp/godot.zip
+          unzip -q /tmp/godot.zip -d /tmp/godot
+          sudo install /tmp/godot/Godot_v${GODOT_VERSION}-stable_linux.x86_64 /usr/local/bin/godot
+          curl --retry 3 -fsSL "$BASE/Godot_v${GODOT_VERSION}-stable_export_templates.tpz" -o /tmp/templates.zip
+          unzip -q /tmp/templates.zip -d /tmp/godot-templates
+          mkdir -p "$HOME/.local/share/godot/export_templates"
+          mv /tmp/godot-templates/templates "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable"
+      - name: Import and validate
+        run: |
+          godot --headless --editor --path . --import
+          godot --headless --path . --script Main.gd --check-only
+      - name: Smoke test startup
+        run: |
+          set -o pipefail
+          godot --headless --path . --quit-after 180 2>&1 | tee /tmp/smoke.log
+          if grep -E 'SCRIPT ERROR|Parse Error' /tmp/smoke.log; then exit 1; fi
+      - name: Export Windows
+        run: |
+          mkdir -p build/windows
+          godot --headless --path . --export-release 'Windows Desktop' build/windows/PirateNotoriety.exe
+          test -s build/windows/PirateNotoriety.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PirateNotoriety-Windows
+          path: build/windows/
+          if-no-files-found: error
+      - name: Export browser
+        run: |
+          mkdir -p build/web
+          godot --headless --path . --export-release Web build/web/index.html
+          test -s build/web/index.html
+          test -s build/web/index.wasm
+          touch build/web/.nojekyll
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PirateNotoriety-Web
+          path: build/web/
+          include-hidden-files: true
+          if-no-files-found: error
